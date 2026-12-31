@@ -1,5 +1,8 @@
+from types import SimpleNamespace as NS
+
 import pytest
 
+from app.agent import NO_ANSWER, Agent
 from app.chunking import chunk_filing
 from app.retrieval import HybridIndex
 from app.tools import safe_eval
@@ -65,3 +68,47 @@ def test_numeric_match_and_summary():
         {"type": "point", "correct": False, "verified": False, "latency_s": 2.0},
     ])
     assert s["numeric_accuracy"] == 0.5 and s["hallucination_rate"] == 0.5
+
+
+def test_verifier_flags_a_real_number_with_the_wrong_name_or_year():
+    rows = [{"metric": "revenue", "value": 383285000000, "fy_end": "2023-09-30"},
+            {"metric": "revenue", "value": 394328000000, "fy_end": "2022-09-24"},
+            {"metric": "net_income", "value": 96995000000, "fy_end": "2023-09-30"}]
+    ok = ["Revenue was $383.3 billion in fiscal 2023.", "Net sales were $383.3 billion and net income was $97.0 billion.",
+          "Revenue fell from $394.3 billion in 2022 to $383.3 billion in 2023.", "In 2023 it was $383.3 billion."]
+    wrong = ["Net income was $383.3 billion in fiscal 2023.", "Revenue was $394.3 billion in 2023.",
+             "Revenue was $97.0 billion."]
+    for a in ok:
+        assert verify(a, [rows])["ok"], a
+    for a in wrong:
+        assert verify(a, [rows])["mislabelled"], a
+    # Many companies call the year that ends in January by the earlier year
+    january = [{"metric": "revenue", "value": 107412000000, "fy_end": "2024-02-03"}]
+    assert verify("Revenue was $107.4 billion in fiscal 2023.", [january])["ok"]
+
+
+def _agent(replies):
+    """An agent whose model gives these replies in order, then repeats the last one."""
+    calls = []
+
+    def create(**kw):
+        calls.append(kw)
+        return replies[min(len(calls), len(replies)) - 1]
+    agent = Agent(HybridIndex())
+    agent._client = NS(messages=NS(create=create))
+    return agent, calls
+
+
+def test_running_out_of_steps_is_never_a_verified_empty_answer():
+    tool = NS(content=[NS(type="tool_use", name="calculator", input={"expression": "20*2"}, id="t1")])
+    stuck, calls = _agent([tool])
+    r = stuck.answer("What was AAPL revenue in 2023?")
+    assert r["answer"] == NO_ANSWER and r["verified"] is False
+    assert calls[-1]["tool_choice"] == {"type": "none"}
+    roles = [m["role"] for m in calls[-1]["messages"]]
+    assert all(a != b for a, b in zip(roles, roles[1:]))
+
+    text = NS(content=[NS(type="text", text="The result is 40.")])
+    recovers, _ = _agent([tool] * 6 + [text])
+    r = recovers.answer("What is 20 times 2?")
+    assert r["answer"] == "The result is 40." and r["verified"] is True

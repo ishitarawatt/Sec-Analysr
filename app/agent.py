@@ -1,7 +1,7 @@
 """Tool-using planner/executor agent with a verification pass.
 
 Flow: plan+act loop (LLM chooses tools) -> draft answer -> deterministic verifier
-checks every number against tool evidence -> one repair round if unsupported.
+checks every number, its name and its year against tool evidence -> one repair round.
 Every step is recorded in a trace returned to the caller (and loggable to Langfuse)."""
 from __future__ import annotations
 
@@ -22,6 +22,18 @@ Rules:
 3. Use calculator for all arithmetic (growth, margins, ratios).
 4. If evidence is missing, say so plainly rather than guessing.
 5. Be concise. State units (USD billions/millions) and fiscal years explicitly."""
+
+
+NO_ANSWER = ("I couldn't finish this question within the step limit. "
+             "Try asking about one company or one figure at a time.")
+
+
+def _add_user_text(msgs: list[dict], text: str) -> list[dict]:
+    """Add a user message, joining it to the last one if that is already from the user."""
+    if msgs[-1]["role"] == "user" and isinstance(msgs[-1]["content"], list):
+        last = {"role": "user", "content": [*msgs[-1]["content"], {"type": "text", "text": text}]}
+        return [*msgs[:-1], last]
+    return [*msgs, {"role": "user", "content": text}]
 
 
 class Agent:
@@ -67,15 +79,23 @@ class Agent:
 
         check = verify(final, evidence)
         if not check["ok"]:
-            msgs.append({"role": "user", "content":
-                         f"Verifier flagged numbers not found in evidence: {check['unsupported_numbers']}. "
-                         "Fix using tools or remove them, then answer again."})
+            if check["empty"]:
+                ask = "Stop using tools. Answer the question now, using only the results above."
+            else:
+                ask = (f"Verifier: numbers not found in the results: {check['unsupported_numbers']}. "
+                       f"Numbers with the wrong name or year: {check['mislabelled']}. "
+                       "Fix them from the results above or remove them, then answer again.")
+            # Tools are switched off here: this is the last call, so a tool request could never be run
+            msgs = _add_user_text(msgs, ask)
             resp = self._client.messages.create(model=settings.llm_model, max_tokens=1000,
-                                                system=SYSTEM, tools=TOOL_SPECS, messages=msgs)
+                                                system=SYSTEM, tools=TOOL_SPECS,
+                                                tool_choice={"type": "none"}, messages=msgs)
             text = "".join(b.text for b in resp.content if b.type == "text")
-            if text:
+            if text.strip():
                 final, check = text, verify(text, evidence)
             trace.append({"step": "repair", "verifier": check})
+        if not final.strip():
+            final = NO_ANSWER
         return {"answer": final, "verified": check["ok"], "verifier": check,
                 "trace": trace, "mode": "llm", "latency_s": round(time.time() - t0, 2)}
 
